@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build MacDown Lite — an arm64-native, read-only Markdown viewer.
+# Build MacDown Lite — an arm64-native paginated Markdown editor.
 # Requires only the Xcode Command Line Tools (clang + swiftc).
 set -euo pipefail
 
@@ -51,6 +51,7 @@ cp Resources/Help.md "$APP_DIR/Contents/Resources/Help.md"
 cp Resources/search.js "$APP_DIR/Contents/Resources/search.js"
 cp Resources/export-model.js "$APP_DIR/Contents/Resources/export-model.js"
 cp -R Resources/mathjax "$APP_DIR/Contents/Resources/mathjax"
+cp -R Resources/editor "$APP_DIR/Contents/Resources/editor"
 
 # App icon (generated on first build, then cached).
 if [ ! -f "$BUILD_DIR/AppIcon.icns" ]; then
@@ -64,10 +65,13 @@ echo "==> 5/5  签名 (ad-hoc)"
 # and codesign refuses to sign a bundle carrying such detritus. Strip first.
 xattr -cr "$APP_DIR" 2>/dev/null || true
 if sign_out=$(codesign --force --sign - "$APP_DIR" 2>&1); then
-    if codesign --verify "$APP_DIR" >/dev/null 2>&1; then
-        echo "        签名校验通过"
+    # iCloud may attach FinderInfo/fileprovider xattrs immediately after copy.
+    # They are not part of the signed bytes; clear them before strict verification.
+    xattr -cr "$APP_DIR" 2>/dev/null || true
+    if codesign --verify --strict "$APP_DIR" >/dev/null 2>&1; then
+        echo "        严格签名校验通过"
     else
-        echo "        ⚠️  签名完成但校验未通过"
+        echo "        ⚠️  签名完成但严格校验未通过"
     fi
 else
     echo "        ⚠️  签名失败："

@@ -9,6 +9,8 @@ import WebKit
 ///   mdview://fs/<abs path>   -> <abs path> on disk
 final class AssetSchemeHandler: NSObject, WKURLSchemeHandler {
 
+    var documentDirectory: URL?
+
     static let scheme = "mdview"
     static let bundleHost = "bundle"
     static let fileSystemHost = "fs"
@@ -32,7 +34,14 @@ final class AssetSchemeHandler: NSObject, WKURLSchemeHandler {
         var fileURL: URL?
         switch url.host {
         case Self.bundleHost:
-            fileURL = Resources.root.appendingPathComponent(stripLeadingSlash(url.path))
+            let relative = stripLeadingSlash(url.path)
+            let bundled = Resources.root.appendingPathComponent(relative)
+            if FileManager.default.fileExists(atPath: bundled.path) {
+                fileURL = bundled
+            } else if let documentDirectory {
+                let documentRelative = relative.hasPrefix("editor/") ? String(relative.dropFirst(7)) : relative
+                fileURL = documentDirectory.appendingPathComponent(documentRelative)
+            }
         case Self.fileSystemHost:
             fileURL = URL(fileURLWithPath: url.path)   // url.path is already absolute
         default:

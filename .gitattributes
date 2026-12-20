@@ -4,6 +4,8 @@ Sources/choedown/*    linguist-vendored
 Resources/prism/*     linguist-vendored
 Resources/mathjax/*   linguist-vendored
 Resources/Themes/*    linguist-vendored
+Resources/editor/*    linguist-vendored linguist-generated
+Resources/editor/editor.js -whitespace
 docs/*                linguist-documentation
 
 # 保持跨平台一致的行尾

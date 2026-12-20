@@ -1,122 +1,78 @@
 import AppKit
 import WebKit
 
-/// One window showing one markdown document.
-///
-/// The window is a split view: an optional plain-text editor on the left and the
-/// rendered preview on the right. With the editor collapsed it is a pure
-/// read-only viewer.
 final class ViewerWindowController: NSWindowController {
 
-    private(set) var fileURL: URL
-    let webView: DropWebView
-
-    private let editorVC = EditorViewController()
+    let editorVC = EditorViewController()
+    private let outlineVC = OutlineViewController()
+    private let formatVC = FormatBarViewController()
+    private let statusVC = StatusBarViewController()
     private let splitVC = NSSplitViewController()
-    private var editorItem: NSSplitViewItem!
-
-    /// Preview column: find bar stacked above the web view.
-    private let findBarVC = FindBarViewController()
-    private var findBarHeight: NSLayoutConstraint!
-    private var findBarVisible = false
-    private var previewColumn: NSStackView!
-
-    /// Guards against out-of-order `evaluateJavaScript` callbacks: typing
-    /// "MARKER" fires one search per keystroke, and a slow reply for "M" must
-    /// not overwrite the result for "MARKER".
-    private var searchGeneration = 0
-
-    private let schemeHandler = AssetSchemeHandler()
+    private let model: MarkdownDocument
+    private var outlineItem: NSSplitViewItem!
+    private var modeControl: NSSegmentedControl!
     private var watcher: FileWatcher?
-    private var markdown: String = ""
-    private var isDirty = false
-    private var previewWorkItem: DispatchWorkItem?
+    private var hasPresentedEditorError = false
+    private var autoFitZoom = true
+    private var isAutoFitting = false
 
+    private(set) var isEditing = true
     var onClose: ((ViewerWindowController) -> Void)?
     var onOpenURLs: (([URL]) -> Void)?
 
-    private static let autosaveName = "MacDownLiteWindow"
+    private var documentModel: MarkdownDocument { model }
+    var fileURL: URL {
+        documentModel.fileURL ?? FileManager.default.temporaryDirectory.appendingPathComponent("未命名文档.md")
+    }
+    var webView: DropWebView { editorVC.webView }
+    var currentMarkdown: String { documentModel.markdown }
+    private static let autosaveName = "MacDownLite2Window"
 
-    // MARK: - Init
-
-    init(fileURL: URL) {
-        self.fileURL = fileURL
-
-        let config = WKWebViewConfiguration()
-        config.setURLSchemeHandler(schemeHandler, forURLScheme: AssetSchemeHandler.scheme)
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-
-        let web = DropWebView(frame: NSRect(x: 0, y: 0, width: 620, height: 720),
-                              configuration: config)
-        self.webView = web
-
-        // Preview column = [find bar][web view], the bar collapsed by default.
-        let column = NSStackView(views: [findBarVC.view, web])
-        column.orientation = .vertical
-        column.spacing = 0
-        column.distribution = .fill
-        self.previewColumn = column
-
-        let previewVC = NSViewController()
-        previewVC.view = column
-
-        // Collapse the bar until the user asks for it.
-        findBarVC.view.isHidden = true
-        findBarHeight = findBarVC.view.heightAnchor.constraint(equalToConstant: 0)
-        findBarHeight.isActive = true
-
-        let editorItem = NSSplitViewItem(viewController: editorVC)
-        editorItem.minimumThickness = 220
-        editorItem.canCollapse = true
-        let previewItem = NSSplitViewItem(viewController: previewVC)
-        previewItem.minimumThickness = 260
-
-        splitVC.addSplitViewItem(editorItem)
-        splitVC.addSplitViewItem(previewItem)
-        self.editorItem = editorItem
-
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered,
-                              defer: false)
-        window.minSize = NSSize(width: 360, height: 260)
-        window.contentViewController = splitVC
+    init(document: MarkdownDocument) {
+        self.model = document
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 840),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.minSize = NSSize(width: 900, height: 600)
         window.tabbingMode = .preferred
+        window.isRestorable = false
+        window.titlebarAppearsTransparent = false
 
         super.init(window: window)
-
-        editorItem.isCollapsed = !Settings.editorVisible
-
+        configureContent()
+        configureToolbar()
         window.delegate = self
-        web.navigationDelegate = self
-        web.uiDelegate = self
-        web.allowsMagnification = true
-        web.setValue(false, forKey: "drawsBackground")
-        web.onDropFiles = { [weak self] urls in self?.onOpenURLs?(urls) }
-
-        editorVC.onTextChange = { [weak self] text in
-            guard let self else { return }
-            self.isDirty = true
-            self.updateTitle()
-            self.schedulePreview(text)
-        }
-        editorVC.onSave = { [weak self] in self?.save() }
-
-        findBarVC.onQueryChange = { [weak self] query, caseSensitive in
-            self?.runSearch(query: query, caseSensitive: caseSensitive, resetIndex: true)
-        }
-        findBarVC.onStep = { [weak self] direction in
-            self?.stepSearch(direction)
-        }
-        findBarVC.onDismiss = { [weak self] in self?.hideFindBar() }
 
         if !window.setFrameUsingName(Self.autosaveName) { window.center() }
         window.setFrameAutosaveName(Self.autosaveName)
 
-        startWatching()
-        render()
-        restoreZoom()
+        editorVC.onReady = { [weak self] in self?.render() }
+        editorVC.onLoad = { [weak self] snapshot in
+            guard let self else { return }
+            self.documentModel.markdown = snapshot.markdown
+            self.update(snapshot, dirty: false)
+        }
+        editorVC.onChange = { [weak self] snapshot in
+            guard let self else { return }
+            self.documentModel.markdown = snapshot.markdown
+            self.documentModel.updateChangeCount(.changeDone)
+            self.update(snapshot, dirty: true)
+        }
+        editorVC.onLayout = { [weak self] count in self?.statusVC.updatePageCount(count) }
+        editorVC.onError = { [weak self] message in self?.presentEditorError(message) }
+        editorVC.onDropFiles = { [weak self] urls in self?.onOpenURLs?(urls) }
+        editorVC.onViewportChange = { [weak self] width in self?.fitZoom(width) }
+
+        outlineVC.onSelect = { [weak self] index in self?.editorVC.goToBlock(index) }
+        formatVC.onCommand = { [weak self] command, value in self?.editorVC.execute(command, value: value) }
+        formatVC.onInsertImage = { [weak self] in self?.insertImage() }
+        statusVC.onZoom = { [weak self] value in self?.zoom = value }
+
         updateTitle()
+        startWatching()
     }
 
     @available(*, unavailable)
@@ -124,292 +80,227 @@ final class ViewerWindowController: NSWindowController {
 
     deinit { watcher?.stop() }
 
-    // MARK: - Editing state
+    private func configureContent() {
+        outlineVC.title = "大纲"
+        outlineItem = NSSplitViewItem(viewController: outlineVC)
+        outlineItem.minimumThickness = 140
+        outlineItem.maximumThickness = 240
+        outlineItem.preferredThicknessFraction = 0.14
+        outlineItem.holdingPriority = NSLayoutConstraint.Priority(490)
+        outlineItem.canCollapse = true
 
-    var isEditing: Bool { !editorItem.isCollapsed }
+        let editorItem = NSSplitViewItem(viewController: editorVC)
+        editorItem.minimumThickness = 520
+        editorItem.holdingPriority = .defaultLow
+        splitVC.addSplitViewItem(outlineItem)
+        splitVC.addSplitViewItem(editorItem)
 
-    func toggleEditor() {
-        if editorItem.isCollapsed {
-            editorVC.setText(markdown)
-            editorVC.applyAppearance(isDark: ThemeManager.current.isDark)
-            editorItem.isCollapsed = false
-            window?.makeFirstResponder(editorVC.textView)
-        } else {
-            editorItem.isCollapsed = true
+        let container = NSView()
+        for child in [formatVC.view, splitVC.view, statusVC.view] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(child)
         }
-        Settings.editorVisible = isEditing
+        formatVC.view.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        statusVC.view.heightAnchor.constraint(equalToConstant: 27).isActive = true
+        NSLayoutConstraint.activate([
+            formatVC.view.topAnchor.constraint(equalTo: container.topAnchor),
+            formatVC.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            formatVC.view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            splitVC.view.topAnchor.constraint(equalTo: formatVC.view.bottomAnchor),
+            splitVC.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            splitVC.view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            splitVC.view.bottomAnchor.constraint(equalTo: statusVC.view.topAnchor),
+            statusVC.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            statusVC.view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            statusVC.view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        let content = NSViewController()
+        content.view = container
+        window?.contentViewController = content
+    }
+
+    private func configureToolbar() {
+        let toolbar = NSToolbar(identifier: "MacDownLite.Document")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        window?.toolbar = toolbar
+        window?.toolbarStyle = .unifiedCompact
+    }
+
+    func render() {
+        editorVC.documentDirectory = documentModel.fileURL?.deletingLastPathComponent()
+        editorVC.loadMarkdown(documentModel.markdown, filename: documentModel.displayName)
+        editorVC.setEditable(isEditing, viewMode: isEditing ? "print" : "web")
+        editorVC.setZoom(Settings.zoom)
+        statusVC.updateZoom(Settings.zoom)
+        updateTitle()
+    }
+
+    func reload() {
+        do {
+            try documentModel.reloadFromDisk()
+            render()
+        } catch {
+            showError(error)
+        }
     }
 
     func save() {
-        guard isEditing else { return }
-        do {
-            try editorVC.text.write(to: fileURL, atomically: true, encoding: .utf8)
-            markdown = editorVC.text
-            isDirty = false
-            updateTitle()
-            watcher?.refreshBaseline()
-        } catch {
-            let alert = NSAlert(error: error)
-            alert.messageText = "保存失败"
-            alert.informativeText = "无法写入 \(fileURL.path)"
-            if let window { alert.beginSheetModal(for: window) }
+        documentModel.save(self)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self else { return }
+            self.statusVC.update(saved: !self.documentModel.isDocumentEdited,
+                                 words: self.currentWords,
+                                 characters: self.currentCharacters)
+            self.updateTitle()
         }
     }
 
-    // MARK: - Rendering
+    func saveAs() { documentModel.saveAs(self) }
 
-    func render() {
-        markdown = Self.readMarkdown(at: fileURL)
-        if isEditing { editorVC.reloadText(markdown) }
-        loadPreview(markdown)
-    }
+    private var currentWords = 0
+    private var currentCharacters = 0
 
-    func reload() { render() }
-
-    private func schedulePreview(_ text: String) {
-        previewWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in self?.loadPreview(text) }
-        previewWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
-    }
-
-    private func loadPreview(_ text: String) {
-        // Pull TeX out first so hoedown never sees it (see MathPreprocessor).
-        let mathEnabled = Settings.mathJaxEnabled
-        let prepared = mathEnabled
-            ? MathPreprocessor.preprocess(text, enableDollar: Settings.mathDollarDelimiter)
-            : MathPreprocessor.Result(markdown: text, spans: [])
-
-        var body = MarkdownRenderer.bodyHTML(prepared.markdown)
-        if mathEnabled, prepared.hasMath {
-            body = MathPreprocessor.restore(in: body, spans: prepared.spans)
-        }
-        body = HTMLBuilder.rewriteFileURLs(body)
-        body = HTMLBuilder.expandTOC(in: body, markdown: prepared.markdown)
-
-        let theme = ThemeManager.current
-        let html = HTMLBuilder.document(bodyHTML: body,
-                                        title: fileURL.deletingPathExtension().lastPathComponent,
-                                        theme: theme)
-
-        window?.appearance = theme.isDark ? NSAppearance(named: .darkAqua) : nil
-        editorVC.applyAppearance(isDark: theme.isDark)
-        webView.loadHTMLString(html, baseURL: AssetSchemeHandler.baseURL(forDocumentAt: fileURL))
-        refreshSearchAfterRender()
+    private func update(_ snapshot: EditorSnapshot, dirty: Bool) {
+        outlineVC.entries = snapshot.outline
+        currentWords = snapshot.words
+        currentCharacters = snapshot.characters
+        statusVC.update(saved: !dirty && !documentModel.isDocumentEdited,
+                        words: snapshot.words,
+                        characters: snapshot.characters)
+        updateTitle()
     }
 
     private func updateTitle() {
-        let name = fileURL.lastPathComponent
-        window?.title = isDirty ? "• \(name)" : name
-        window?.isDocumentEdited = isDirty
+        window?.title = documentModel.displayName
+        window?.isDocumentEdited = documentModel.isDocumentEdited
     }
 
-    // MARK: - Find (⌘F)
-
-    var isFinding: Bool { findBarVisible }
-
-    func showFindBar() {
-        if findBarVisible {
-            findBarVC.focus()
-            return
-        }
-        findBarVisible = true
-        findBarVC.view.isHidden = false
-        findBarHeight.animator().constant = 38
-        findBarVC.focus()
-        // Re-apply the query so highlights come back after the bar was hidden.
-        if !findBarVC.query.isEmpty {
-            runSearch(query: findBarVC.query,
-                      caseSensitive: Settings.findCaseSensitive,
-                      resetIndex: true)
-        }
+    func toggleEditor() {
+        isEditing.toggle()
+        modeControl?.selectedSegment = isEditing ? 0 : 1
+        formatVC.view.isHidden = !isEditing
+        editorVC.setEditable(isEditing, viewMode: isEditing ? "print" : "web")
     }
-
-    func hideFindBar() {
-        guard findBarVisible else { return }
-        searchGeneration += 1          // invalidate any in-flight search
-        findBarVisible = false
-        findBarHeight.animator().constant = 0
-        findBarVC.view.isHidden = true
-        findBarVC.clearCount()
-        webView.evaluateJavaScript("window.__macdownLiteSearch && window.__macdownLiteSearch.clear();",
-                                   completionHandler: nil)
-        window?.makeFirstResponder(webView)
-    }
-
-    /// Jump straight into find, pre-filled with the current selection if any.
-    func performFind() {
-        showFindBar()
-    }
-
-    /// Run a fresh search and report the count back to the bar.
-    private func runSearch(query: String, caseSensitive: Bool, resetIndex: Bool) {
-        guard findBarVisible else { return }
-        guard !query.isEmpty else {
-            findBarVC.clearCount()
-            webView.evaluateJavaScript("window.__macdownLiteSearch && window.__macdownLiteSearch.clear();",
-                                       completionHandler: nil)
-            return
-        }
-
-        searchGeneration += 1
-        let generation = searchGeneration
-
-        let escaped = Self.jsString(query)
-        let script = """
-        (function () {
-          var s = window.__macdownLiteSearch;
-          if (!s) return { count: 0, index: -1, supported: false };
-          var n = s.search(\(escaped), \(caseSensitive ? "true" : "false"));
-          return { count: n, index: s.index, supported: true };
-        })();
-        """
-        webView.evaluateJavaScript(script) { [weak self] result, error in
-            guard let self else { return }
-            guard generation == self.searchGeneration else { return }   // stale reply
-            if let error {
-                NSLog("find failed: \(error)")
-                self.findBarVC.updateCount(matches: 0, current: 0)
-                return
-            }
-            let dict = result as? [String: Any]
-            let count = dict?["count"] as? Int ?? 0
-            let index = dict?["index"] as? Int ?? 0
-            self.findBarVC.updateCount(matches: count, current: max(0, index))
-        }
-    }
-
-    /// Menu-driven "find next/previous": opens the bar if needed, then steps.
-    func stepSearchFromMenu(_ direction: Int) {
-        if !findBarVisible {
-            guard !findBarVC.query.isEmpty else {
-                showFindBar()
-                return
-            }
-            showFindBar()
-        }
-        guard !findBarVC.query.isEmpty else { return }
-        stepSearch(direction)
-    }
-
-    private func stepSearch(_ direction: Int) {
-        guard findBarVisible, !findBarVC.query.isEmpty else { return }
-        searchGeneration += 1
-        let generation = searchGeneration
-
-        let script = """
-        (function () {
-          var s = window.__macdownLiteSearch;
-          if (!s || !s.count) return { count: 0, index: -1 };
-          var i = s.next(\(direction), \(Settings.findWrapAround ? "true" : "false"));
-          return { count: s.count, index: i };
-        })();
-        """
-        webView.evaluateJavaScript(script) { [weak self] result, _ in
-            guard let self else { return }
-            guard generation == self.searchGeneration else { return }
-            let dict = result as? [String: Any]
-            let count = dict?["count"] as? Int ?? 0
-            let index = dict?["index"] as? Int ?? 0
-            self.findBarVC.updateCount(matches: count, current: max(0, index))
-        }
-    }
-
-    /// Re-run the active query after the document was re-rendered.
-    private func refreshSearchAfterRender() {
-        guard findBarVisible, !findBarVC.query.isEmpty else { return }
-        // The new document needs its search.js to finish loading first.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self, self.findBarVisible else { return }
-            self.runSearch(query: self.findBarVC.query,
-                           caseSensitive: Settings.findCaseSensitive,
-                           resetIndex: true)
-        }
-    }
-
-    private static func jsString(_ s: String) -> String {
-        // JSON-encode so quotes/newlines/backslashes cannot break out.
-        let data = try? JSONSerialization.data(withJSONObject: [s], options: [])
-        guard let data,
-              let arr = String(data: data, encoding: .utf8),
-              arr.count >= 2 else {
-            return "\"\""
-        }
-        return String(arr.dropFirst().dropLast())   // strip the surrounding [ ]
-    }
-
-    // MARK: - Zoom
 
     var zoom: Double {
-        get { webView.pageZoom }
+        get { Settings.zoom }
         set {
-            let clamped = min(max(newValue, 0.25), 5.0)
-            webView.pageZoom = clamped
-            Settings.zoom = clamped
+            if !isAutoFitting { autoFitZoom = false }
+            let value = min(max(newValue, 0.5), 2.0)
+            Settings.zoom = value
+            editorVC.setZoom(value)
+            statusVC.updateZoom(value)
         }
     }
 
-    func zoomIn()    { zoom += 0.1 }
-    func zoomOut()   { zoom -= 0.1 }
-    func zoomReset() { zoom = 1.0 }
-    func restoreZoom() { webView.pageZoom = Settings.zoom }
+    func zoomIn() { zoom += 0.1 }
+    func zoomOut() { zoom -= 0.1 }
+    func zoomReset() {
+        autoFitZoom = true
+        fitZoom(editorVC.view.bounds.width)
+    }
+    func restoreZoom() { editorVC.setZoom(Settings.zoom) }
 
-    // MARK: - Printing
-
-    func printDocument() {
-        guard let window else { return }
-        let info = configuredPrintInfo()
-        let op = webView.printOperation(with: info)
-        op.showsPrintPanel = true
-        op.showsProgressPanel = true
-        op.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+    private func fitZoom(_ width: CGFloat) {
+        guard autoFitZoom, width > 0 else { return }
+        let fit = min(1.0, max(0.5, Double((width - 36) / 794)))
+        guard abs(fit - Settings.zoom) > 0.015 else { return }
+        isAutoFitting = true
+        zoom = fit
+        isAutoFitting = false
     }
 
-    // MARK: - File watching
+    func showFindBar() { editorVC.execute("find-dialog") }
+    func hideFindBar() {}
+    func stepSearchFromMenu(_ direction: Int) { editorVC.execute("find-dialog") }
+
+    func setDocumentStyle(_ style: String) {
+        editorVC.setDocumentStyle(style)
+    }
 
     private func startWatching() {
-        let w = FileWatcher(url: fileURL)
-        w.onChange = { [weak self] in
-            guard let self, self.window?.isVisible == true else { return }
-            // While editing, only pick up external changes if we have nothing
-            // unsaved (otherwise our own save would clobber the buffer).
-            if self.isEditing && self.isDirty { return }
-            self.render()
-        }
-        w.start()
-        watcher = w
+        guard documentModel.fileURL != nil else { return }
+        let watcher = FileWatcher(url: fileURL)
+        watcher.onChange = { [weak self] in self?.handleExternalChange() }
+        watcher.start()
+        self.watcher = watcher
     }
 
-    private static func readMarkdown(at url: URL) -> String {
-        if let s = try? String(contentsOf: url, encoding: .utf8) { return s }
-        var enc: String.Encoding = .utf8
-        if let s = try? String(contentsOf: url, usedEncoding: &enc) { return s }
-        return "# 无法读取文件\n\n`\(url.path)`\n\n可能是二进制文件，或使用了不支持的文本编码。"
+    private func handleExternalChange() {
+        guard documentModel.fileURL != nil, let text = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
+        guard text != documentModel.markdown else { return }
+        guard window?.isVisible == true else { return }
+        if !documentModel.isDocumentEdited {
+            documentModel.applyExternalChange(text)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "磁盘上的文档已更改"
+        alert.informativeText = "可以保留当前编辑版本，或放弃当前更改并载入磁盘版本。"
+        alert.addButton(withTitle: "保留当前版本")
+        alert.addButton(withTitle: "载入磁盘版本")
+        guard let window else { return }
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertSecondButtonReturn else { return }
+            self.documentModel.applyExternalChange(text)
+        }
+    }
+
+    private func insertImage() {
+        guard documentModel.fileURL != nil else {
+            let alert = NSAlert()
+            alert.messageText = "请先保存文档"
+            alert.informativeText = "保存后才能把图片复制到文档旁的素材文件夹。"
+            if let window { alert.beginSheetModal(for: window) }
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .gif, .webP]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+        do {
+            let documentDirectory = fileURL.deletingLastPathComponent()
+            let assetsName = fileURL.deletingPathExtension().lastPathComponent + ".assets"
+            let assets = documentDirectory.appendingPathComponent(assetsName, isDirectory: true)
+            try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+            var destination = assets.appendingPathComponent(source.lastPathComponent)
+            if destination.standardizedFileURL != source.standardizedFileURL {
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    let base = destination.deletingPathExtension().lastPathComponent
+                    let ext = destination.pathExtension
+                    destination = assets.appendingPathComponent("\(base)-\(UUID().uuidString.prefix(8)).\(ext)")
+                }
+                try FileManager.default.copyItem(at: source, to: destination)
+            }
+            let relative = "\(assetsName)/\(destination.lastPathComponent)"
+            editorVC.insertImage(relative)
+        } catch {
+            showError(error)
+        }
+    }
+
+    private func presentEditorError(_ message: String) {
+        NSLog("editor: \(message)")
+        guard !hasPresentedEditorError, let window else { return }
+        hasPresentedEditorError = true
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "编辑器加载失败"
+        alert.informativeText = message
+        alert.beginSheetModal(for: window)
+    }
+
+    private func showError(_ error: Error) {
+        guard let window else { return }
+        let alert = NSAlert(error: error)
+        alert.beginSheetModal(for: window)
     }
 }
 
-// MARK: - NSWindowDelegate
-
 extension ViewerWindowController: NSWindowDelegate {
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard isDirty else { return true }
-        let alert = NSAlert()
-        alert.messageText = "要保存对“\(fileURL.lastPathComponent)”的更改吗？"
-        alert.informativeText = "如果不保存，你的更改将丢失。"
-        alert.addButton(withTitle: "保存")
-        alert.addButton(withTitle: "不保存")
-        alert.addButton(withTitle: "取消")
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            save()
-            return true
-        case .alertSecondButtonReturn:
-            return true
-        default:
-            return false
-        }
-    }
 
     func windowWillClose(_ notification: Notification) {
         watcher?.stop()
@@ -417,51 +308,90 @@ extension ViewerWindowController: NSWindowDelegate {
     }
 }
 
-// MARK: - Navigation
+extension ViewerWindowController: NSToolbarDelegate {
 
-extension ViewerWindowController: WKNavigationDelegate {
+    private enum Item {
+        static let sidebar = NSToolbarItem.Identifier("sidebar")
+        static let new = NSToolbarItem.Identifier("new")
+        static let open = NSToolbarItem.Identifier("open")
+        static let mode = NSToolbarItem.Identifier("mode")
+        static let find = NSToolbarItem.Identifier("find")
+        static let page = NSToolbarItem.Identifier("page")
+        static let export = NSToolbarItem.Identifier("export")
+    }
 
-    func webView(_ webView: WKWebView,
-                 decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard navigationAction.navigationType == .linkActivated,
-              let url = navigationAction.request.url else {
-            decisionHandler(.allow)
-            return
-        }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
 
-        switch url.scheme {
-        case "http", "https":
-            NSWorkspace.shared.open(url)
-            decisionHandler(.cancel)
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [Item.sidebar, Item.new, Item.open, .flexibleSpace, Item.mode, .flexibleSpace,
+         Item.find, Item.page, Item.export]
+    }
 
-        case AssetSchemeHandler.scheme:
-            if url.fragment != nil {
-                decisionHandler(.allow)
-            } else if url.host == AssetSchemeHandler.fileSystemHost {
-                NSWorkspace.shared.open(URL(fileURLWithPath: url.path))
-                decisionHandler(.cancel)
-            } else {
-                decisionHandler(.allow)
-            }
-
-        case "file":
-            NSWorkspace.shared.open(url)
-            decisionHandler(.cancel)
-
+    func toolbar(_ toolbar: NSToolbar,
+                 itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        switch itemIdentifier {
+        case Item.mode:
+            modeControl = NSSegmentedControl(labels: ["编辑", "阅读"], trackingMode: .selectOne,
+                                             target: self, action: #selector(changeModeAction))
+            modeControl.selectedSegment = isEditing ? 0 : 1
+            modeControl.widthAnchor.constraint(equalToConstant: 142).isActive = true
+            item.view = modeControl
+            item.label = "模式"
+        case Item.sidebar:
+            configure(item, label: "大纲", symbol: "sidebar.leading", action: #selector(toggleOutline))
+        case Item.new:
+            configure(item, label: "新建", symbol: "doc.badge.plus", action: #selector(newDocument))
+        case Item.open:
+            configure(item, label: "打开", symbol: "folder", action: #selector(openDocument))
+        case Item.find:
+            configure(item, label: "查找", symbol: "magnifyingglass", action: #selector(findDocument))
+        case Item.page:
+            configure(item, label: "页面设置", symbol: "doc.badge.gearshape", action: #selector(pageSetup))
+        case Item.export:
+            configure(item, label: "导出", symbol: "square.and.arrow.up", action: #selector(showExportMenu))
         default:
-            decisionHandler(.allow)
+            return nil
         }
+        return item
     }
-}
 
-extension ViewerWindowController: WKUIDelegate {
-
-    func webView(_ webView: WKWebView,
-                 createWebViewWith configuration: WKWebViewConfiguration,
-                 for navigationAction: WKNavigationAction,
-                 windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url { NSWorkspace.shared.open(url) }
-        return nil
+    private func configure(_ item: NSToolbarItem, label: String, symbol: String, action: Selector) {
+        let button = NSButton()
+        button.bezelStyle = .texturedRounded
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        button.imagePosition = .imageOnly
+        button.toolTip = label
+        button.target = self
+        button.action = action
+        item.view = button
+        item.label = label
     }
+
+    @objc private func toggleOutline() {
+        outlineItem.animator().isCollapsed.toggle()
+    }
+
+    @objc private func changeModeAction() { toggleEditor() }
+    @objc private func newDocument() { NSApp.sendAction(#selector(AppDelegate.newDocument(_:)), to: nil, from: self) }
+    @objc private func openDocument() { NSApp.sendAction(#selector(AppDelegate.openDocument(_:)), to: nil, from: self) }
+    @objc private func findDocument() { showFindBar() }
+    @objc private func pageSetup() { editorVC.execute("page-size", value: "more") }
+
+    @objc private func showExportMenu() {
+        let menu = NSMenu()
+        for (title, action) in [("导出 PDF…", #selector(exportPDFAction)), ("导出 Word 文档…", #selector(exportDOCXAction))] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        guard let window, let view = window.toolbar?.visibleItems?.first(where: { $0.itemIdentifier == Item.export })?.view else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
+    }
+
+    @objc private func exportPDFAction() { presentExportPDF() }
+    @objc private func exportDOCXAction() { presentExportDocx() }
 }

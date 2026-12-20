@@ -22,6 +22,7 @@ enum Resources {
 
     static var searchScript: URL { root.appendingPathComponent("search.js") }
     static var exportModelScript: URL { root.appendingPathComponent("export-model.js") }
+    static var editorIndex: URL { root.appendingPathComponent("editor").appendingPathComponent("index.html") }
 
     static func text(at url: URL) -> String? {
         try? String(contentsOf: url, encoding: .utf8)

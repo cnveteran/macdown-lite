@@ -13,7 +13,7 @@ enum Settings {
     static let findCaseSensitiveKey = "findCaseSensitive"
     static let findWrapAroundKey = "findWrapAround"
 
-    static let defaultThemeName = "GitHub2"
+    static let defaultThemeName = "chinese-report"
 
     static var themeName: String {
         get { UserDefaults.standard.string(forKey: themeNameKey) ?? defaultThemeName }
